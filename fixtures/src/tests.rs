@@ -254,6 +254,50 @@ fn composed_real_wasm_preserves_balances_and_authorization() {
     }
 }
 #[test]
+fn prior_deposited_source_shares_stay_outside_the_successful_exit_delta() {
+    let f = fixture(false, false);
+    let prior_guard_shares = 12_345_678i128;
+    let shares = token::Client::new(&f.env, &f.vault);
+    // Seed a prior share balance for the guard under explicit owner transfer auth.
+    shares
+        .mock_auths(&[MockAuth {
+            address: &f.owner,
+            invoke: &MockAuthInvoke {
+                contract: &f.vault,
+                fn_name: "transfer",
+                args: (f.owner.clone(), f.guard.clone(), prior_guard_shares).into_val(&f.env),
+                sub_invokes: &[],
+            },
+        }])
+        .transfer(&f.owner, &f.guard, &prior_guard_shares);
+    authorize(&f, &f.intent);
+    let owner_before = shares.balance(&f.owner);
+    let guard_before = shares.balance(&f.guard);
+    let summary = std::format!(
+        "roles: source_vault/source_share_token={:?}, guard={:?}, recipient_owner={:?}, reviewed_shares={}, prior_guard_shares={}",
+        f.vault, f.guard, f.intent.recipient, f.intent.shares, prior_guard_shares
+    );
+    assert_eq!(
+        guard_before, prior_guard_shares,
+        "guard source-share baseline before exit ({summary})"
+    );
+    let receipt = GuardClient::new(&f.env, &f.guard).execute_exit(&f.intent);
+    assert_eq!(
+        receipt.shares_spent, f.intent.shares,
+        "exactly the reviewed owner shares are spent ({summary})"
+    );
+    assert_eq!(
+        shares.balance(&f.owner),
+        owner_before - f.intent.shares,
+        "owner source-share balance after exit ({summary})"
+    );
+    assert_eq!(
+        shares.balance(&f.guard),
+        guard_before,
+        "guard prior source-share baseline after successful exit ({summary})"
+    );
+}
+#[test]
 fn final_minimum_rolls_back_every_ledger_entry_after_both_swaps() {
     let f = fixture(false, false);
     let mut i = f.intent.clone();

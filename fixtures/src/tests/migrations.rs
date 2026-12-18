@@ -1,5 +1,5 @@
 use super::*;
-use mierkhat_migration::{MigrationClient, MigrationIntent, MigrationProfile};
+use mierkhat_migration::{MigrationClient, MigrationIntent, MigrationProfile, MigrationReceipt};
 use soroban_sdk::{vec, TryFromVal, Val};
 const MIGRATION: &[u8] =
     include_bytes!("../../../target/wasm32v1-none/release/mierkhat_migration.wasm");
@@ -145,6 +145,100 @@ fn auth(f: &Fixture, guard: &Address, draft: &MigrationIntent) {
         },
     }]);
 }
+
+// Label every actor and tracked asset role so a failed assertion does not require reading the fixture.
+fn role_summary(
+    f: &Fixture,
+    destination: &Address,
+    guard: &Address,
+    draft: &MigrationIntent,
+) -> std::string::String {
+    let e = &f.env;
+    let source_assets = f
+        .assets
+        .iter()
+        .map(|a| std::format!("{a:?}"))
+        .collect::<std::vec::Vec<_>>()
+        .join(", ");
+    let destination_assets = vault::Client::new(e, destination)
+        .get_assets()
+        .iter()
+        .map(|a| std::format!("{:?}", a.address))
+        .collect::<std::vec::Vec<_>>()
+        .join(", ");
+    std::format!(
+        "roles: source_share_token={:?}, source_vault={:?}, source_assets=[{}], intermediary_settlement={:?}, destination_share_token={:?}, destination_vault={:?}, destination_assets=[{}], recipient_owner={:?}, migration_guard={:?}",
+        f.vault,
+        f.vault,
+        source_assets,
+        f.settlement,
+        destination,
+        destination,
+        destination_assets,
+        draft.exit.owner,
+        guard,
+    )
+}
+fn success_summary(
+    f: &Fixture,
+    destination: &Address,
+    guard: &Address,
+    draft: &MigrationIntent,
+    receipt: &MigrationReceipt,
+) -> std::string::String {
+    let e = &f.env;
+    let owner_source_shares = token::Client::new(e, &f.vault).balance(&draft.exit.owner);
+    let guard_source_shares = token::Client::new(e, &f.vault).balance(guard);
+    let owner_destination_shares = token::Client::new(e, destination).balance(&draft.exit.owner);
+    let guard_destination_shares = token::Client::new(e, destination).balance(guard);
+    let deposit_assets = vault::Client::new(e, destination)
+        .get_assets()
+        .iter()
+        .map(|a| std::format!("{:?}", a.address))
+        .collect::<std::vec::Vec<_>>()
+        .join(", ");
+    std::format!(
+        "{} | outcome=success | source_shares={{intent_signed={}, receipt_spent={}, owner_after={}, guard_after={}}} | destination_shares={{receipt_minted={}, owner_after={}, guard_after={}}} | deposit_assets=[{}] deposit_amounts={:?} | converted_amounts={:?} | refund_assets={:?} refund_amounts={:?} | intermediary_received={}",
+        role_summary(f, destination, guard, draft),
+        draft.exit.shares,
+        receipt.shares_spent,
+        owner_source_shares,
+        guard_source_shares,
+        receipt.destination_shares,
+        owner_destination_shares,
+        guard_destination_shares,
+        deposit_assets,
+        receipt.deposited,
+        receipt.converted,
+        receipt.refund_assets,
+        receipt.refunds,
+        receipt.received,
+    )
+}
+fn rejected_summary(
+    f: &Fixture,
+    destination: &Address,
+    guard: &Address,
+    draft: &MigrationIntent,
+    cause: &str,
+) -> std::string::String {
+    let e = &f.env;
+    let owner_source_shares = token::Client::new(e, &f.vault).balance(&draft.exit.owner);
+    let guard_source_shares = token::Client::new(e, &f.vault).balance(guard);
+    let owner_destination_shares = token::Client::new(e, destination).balance(&draft.exit.owner);
+    let guard_destination_shares = token::Client::new(e, destination).balance(guard);
+    std::format!(
+        "{} | outcome=rejected | cause={} | source_shares={{intent_signed={}, owner_after={}, guard_after={}}} | destination_shares={{owner_after={}, guard_after={}}} | state_assertion=full_ledger_equals_baseline",
+        role_summary(f, destination, guard, draft),
+        cause,
+        draft.exit.shares,
+        owner_source_shares,
+        guard_source_shares,
+        owner_destination_shares,
+        guard_destination_shares,
+    )
+}
+
 #[test]
 fn partial_migrations_preserve_remainders_and_refund_every_asset() {
     for multi in [false, true] {
@@ -175,44 +269,134 @@ fn partial_migrations_preserve_remainders_and_refund_every_asset() {
         }
         auth(&f, &guard, &draft);
         let receipt = MigrationClient::new(e, &guard).execute_migration(&draft);
+        let success = success_summary(&f, &destination, &guard, &draft, &receipt);
         assert_eq!(
             token::Client::new(e, &f.vault).balance(&f.owner),
-            before - 12345 - draft.exit.shares
+            before - 12345 - draft.exit.shares,
+            "owner source shares after success ({success})"
         );
         assert_eq!(
             token::Client::new(e, &destination).balance(&f.owner),
-            dest_before - 12345 + receipt.destination_shares
+            dest_before - 12345 + receipt.destination_shares,
+            "owner destination shares after success ({success})"
         );
-        assert!(receipt.destination_shares > 0 && before - draft.exit.shares > 0);
+        assert!(
+            receipt.destination_shares > 0 && before - draft.exit.shares > 0,
+            "positive remainder and destination shares after success ({success})"
+        );
         for token_address in tokens.iter() {
-            assert_eq!(token::Client::new(e, &token_address).balance(&guard), 12345);
+            assert_eq!(
+                token::Client::new(e, &token_address).balance(&guard),
+                12345,
+                "guard baseline for asset {token_address:?} after success ({success})"
+            );
         }
-        assert!(MigrationClient::new(e, &guard)
-            .try_execute_migration(&draft)
-            .is_err());
+        assert_eq!(
+            MigrationClient::new(e, &guard).try_execute_migration(&draft),
+            Err(Ok(soroban_sdk::Error::from_contract_error(1008))),
+            "{}",
+            rejected_summary(&f, &destination, &guard, &draft, "1008 AlreadyExecuted")
+        );
     }
 }
 #[test]
 fn destination_minimum_failure_reverts_every_ledger_entry() {
-    let (f, _, guard, mut draft) = setup(true);
+    let (f, destination, guard, mut draft) = setup(true);
     draft.min_destination_shares = 100_000_000_000_000;
     auth(&f, &guard, &draft);
     let before = f.env.to_snapshot().ledger;
     assert_eq!(
         MigrationClient::new(&f.env, &guard).try_execute_migration(&draft),
-        Err(Ok(soroban_sdk::Error::from_contract_error(1012)))
+        Err(Ok(soroban_sdk::Error::from_contract_error(1012))),
+        "{}",
+        rejected_summary(&f, &destination, &guard, &draft, "1012 OutcomeBelowMinimum")
     );
-    assert_eq!(before, f.env.to_snapshot().ledger);
+    assert_eq!(
+        before,
+        f.env.to_snapshot().ledger,
+        "{}",
+        rejected_summary(&f, &destination, &guard, &draft, "1012 OutcomeBelowMinimum")
+    );
     draft.min_destination_shares = 1;
     auth(&f, &guard, &draft);
     MigrationClient::new(&f.env, &guard).execute_migration(&draft);
 }
 
 #[test]
+fn destination_minimum_accepts_exact_floor_and_rejects_one_unit_more() {
+    for multi in [false, true] {
+        // Probe the deterministic fixture once to measure the exact minted destination shares.
+        let (probe, probe_destination, probe_guard, probe_draft) = setup(multi);
+        auth(&probe, &probe_guard, &probe_draft);
+        let probe_receipt =
+            MigrationClient::new(&probe.env, &probe_guard).execute_migration(&probe_draft);
+        let minted = probe_receipt.destination_shares;
+        let probe_summary = success_summary(
+            &probe,
+            &probe_destination,
+            &probe_guard,
+            &probe_draft,
+            &probe_receipt,
+        );
+        assert!(
+            minted > 1,
+            "deterministic fixture must mint more than one destination share ({probe_summary})"
+        );
+
+        // A fresh copy succeeds when the signed minimum equals the exact minted count.
+        let (exact, destination, guard, mut draft) = setup(multi);
+        draft.min_destination_shares = minted;
+        let destination_before = token::Client::new(&exact.env, &destination).balance(&exact.owner);
+        auth(&exact, &guard, &draft);
+        let receipt = MigrationClient::new(&exact.env, &guard).execute_migration(&draft);
+        let success = success_summary(&exact, &destination, &guard, &draft, &receipt);
+        assert_eq!(
+            receipt.destination_shares, minted,
+            "exact floor must mint the deterministic destination-share count ({success})"
+        );
+        assert_eq!(
+            token::Client::new(&exact.env, &destination).balance(&exact.owner),
+            destination_before + minted,
+            "recipient destination shares after exact-floor success ({success})"
+        );
+
+        // A second fresh copy fails when the signed minimum is one unit larger.
+        let (strict, destination, guard, mut draft) = setup(multi);
+        draft.min_destination_shares = minted + 1;
+        auth(&strict, &guard, &draft);
+        let before = strict.env.to_snapshot().ledger;
+        assert_eq!(
+            MigrationClient::new(&strict.env, &guard).try_execute_migration(&draft),
+            Err(Ok(soroban_sdk::Error::from_contract_error(1012))),
+            "{}",
+            rejected_summary(
+                &strict,
+                &destination,
+                &guard,
+                &draft,
+                "1012 OutcomeBelowMinimum at exact minted share count + 1"
+            )
+        );
+        assert_eq!(
+            before,
+            strict.env.to_snapshot().ledger,
+            "{}",
+            rejected_summary(
+                &strict,
+                &destination,
+                &guard,
+                &draft,
+                "1012 OutcomeBelowMinimum at exact minted share count + 1"
+            )
+        );
+    }
+}
+
+#[test]
 fn migration_deadlines_are_exclusive_and_rejection_preserves_full_state() {
     for multi in [false, true] {
         for expire_time in [false, true] {
-            let (f, _, guard, draft) = setup(multi);
+            let (f, destination, guard, draft) = setup(multi);
             auth(&f, &guard, &draft);
             f.env.ledger().with_mut(|ledger| {
                 if expire_time {
@@ -224,9 +408,16 @@ fn migration_deadlines_are_exclusive_and_rejection_preserves_full_state() {
             let before = f.env.to_snapshot().ledger;
             assert_eq!(
                 MigrationClient::new(&f.env, &guard).try_execute_migration(&draft),
-                Err(Ok(soroban_sdk::Error::from_contract_error(1003)))
+                Err(Ok(soroban_sdk::Error::from_contract_error(1003))),
+                "{}",
+                rejected_summary(&f, &destination, &guard, &draft, "1003 Expired")
             );
-            assert_eq!(before, f.env.to_snapshot().ledger);
+            assert_eq!(
+                before,
+                f.env.to_snapshot().ledger,
+                "{}",
+                rejected_summary(&f, &destination, &guard, &draft, "1003 Expired")
+            );
         }
     }
 }
@@ -243,42 +434,83 @@ fn migration_succeeds_at_the_last_valid_time_and_ledger() {
         let source_before = token::Client::new(&f.env, &f.vault).balance(&f.owner);
         let destination_before = token::Client::new(&f.env, &destination).balance(&f.owner);
         let receipt = MigrationClient::new(&f.env, &guard).execute_migration(&draft);
-        assert_eq!(receipt.timestamp, draft.exit.valid_before_time - 1);
-        assert_eq!(receipt.ledger, draft.exit.valid_before_ledger - 1);
+        let success = success_summary(&f, &destination, &guard, &draft, &receipt);
+        assert_eq!(
+            receipt.timestamp,
+            draft.exit.valid_before_time - 1,
+            "receipt timestamp at last valid time ({success})"
+        );
+        assert_eq!(
+            receipt.ledger,
+            draft.exit.valid_before_ledger - 1,
+            "receipt ledger at last valid ledger ({success})"
+        );
         assert_eq!(
             token::Client::new(&f.env, &f.vault).balance(&f.owner),
-            source_before - draft.exit.shares
+            source_before - draft.exit.shares,
+            "owner source shares after success ({success})"
         );
         assert_eq!(
             token::Client::new(&f.env, &destination).balance(&f.owner),
-            destination_before + receipt.destination_shares
+            destination_before + receipt.destination_shares,
+            "owner destination shares after success ({success})"
         );
     }
 }
 #[test]
 fn missing_auth_expiry_and_overspending_are_rejected() {
-    let (f, _, guard, draft) = setup(true);
+    let (f, destination, guard, draft) = setup(true);
     let before = f.env.to_snapshot().ledger;
-    assert!(MigrationClient::new(&f.env, &guard)
-        .try_execute_migration(&draft)
-        .is_err());
-    assert_eq!(before, f.env.to_snapshot().ledger);
+    let rejected = rejected_summary(&f, &destination, &guard, &draft, "missing owner root auth");
+    assert!(
+        MigrationClient::new(&f.env, &guard)
+            .try_execute_migration(&draft)
+            .is_err(),
+        "missing owner auth fails without state change ({rejected})"
+    );
+    assert_eq!(
+        before,
+        f.env.to_snapshot().ledger,
+        "missing owner auth preserves ledger ({rejected})"
+    );
     let mut invalid = draft.clone();
     invalid.exit.valid_before_time = 1000;
     auth(&f, &guard, &invalid);
     let before = f.env.to_snapshot().ledger;
-    assert!(MigrationClient::new(&f.env, &guard)
-        .try_execute_migration(&invalid)
-        .is_err());
-    assert_eq!(before, f.env.to_snapshot().ledger);
+    let expired = rejected_summary(&f, &destination, &guard, &invalid, "expired at 1000");
+    assert!(
+        MigrationClient::new(&f.env, &guard)
+            .try_execute_migration(&invalid)
+            .is_err(),
+        "expired intent fails without state change ({expired})"
+    );
+    assert_eq!(
+        before,
+        f.env.to_snapshot().ledger,
+        "expired intent preserves ledger ({expired})"
+    );
     invalid = draft.clone();
     invalid.convert_inputs = vec![&f.env, i128::MAX, 0];
     auth(&f, &guard, &invalid);
     let before = f.env.to_snapshot().ledger;
-    assert!(MigrationClient::new(&f.env, &guard)
-        .try_execute_migration(&invalid)
-        .is_err());
-    assert_eq!(before, f.env.to_snapshot().ledger);
+    let overspend = rejected_summary(
+        &f,
+        &destination,
+        &guard,
+        &invalid,
+        "conversion input exceeds intermediary received",
+    );
+    assert!(
+        MigrationClient::new(&f.env, &guard)
+            .try_execute_migration(&invalid)
+            .is_err(),
+        "excessive conversion input fails without state change ({overspend})"
+    );
+    assert_eq!(
+        before,
+        f.env.to_snapshot().ledger,
+        "excessive conversion input preserves ledger ({overspend})"
+    );
 }
 
 #[test]
@@ -314,27 +546,51 @@ fn changed_destination_code_or_strategy_rejects_before_spending() {
         let before = f.env.to_snapshot().ledger;
         assert_eq!(
             MigrationClient::new(&f.env, &guard).try_execute_migration(&draft),
-            Err(Ok(soroban_sdk::Error::from_contract_error(1007)))
+            Err(Ok(soroban_sdk::Error::from_contract_error(1007))),
+            "{}",
+            rejected_summary(&f, &destination, &guard, &draft, "1007 DependencyChanged")
         );
-        assert_eq!(before, f.env.to_snapshot().ledger);
+        assert_eq!(
+            before,
+            f.env.to_snapshot().ledger,
+            "{}",
+            rejected_summary(&f, &destination, &guard, &draft, "1007 DependencyChanged")
+        );
     }
 }
 
 #[test]
 fn malformed_deposit_vectors_and_wrong_recipient_roll_back() {
-    let (f, _, guard, draft) = setup(true);
+    let (f, destination, guard, draft) = setup(true);
     for case in 0..3 {
         let mut bad = draft.clone();
-        match case {
-            0 => bad.min_deposit = vec![&f.env, 1],
-            1 => bad.min_deposit = vec![&f.env, 0, 1],
-            _ => bad.exit.recipient = Address::generate(&f.env),
-        }
+        let cause = match case {
+            0 => {
+                bad.min_deposit = vec![&f.env, 1];
+                "malformed short min_deposit vector"
+            }
+            1 => {
+                bad.min_deposit = vec![&f.env, 0, 1];
+                "malformed long min_deposit vector"
+            }
+            _ => {
+                bad.exit.recipient = Address::generate(&f.env);
+                "recipient differs from owner"
+            }
+        };
         auth(&f, &guard, &bad);
         let before = f.env.to_snapshot().ledger;
-        assert!(MigrationClient::new(&f.env, &guard)
-            .try_execute_migration(&bad)
-            .is_err());
-        assert_eq!(before, f.env.to_snapshot().ledger);
+        let rejected = rejected_summary(&f, &destination, &guard, &bad, cause);
+        assert!(
+            MigrationClient::new(&f.env, &guard)
+                .try_execute_migration(&bad)
+                .is_err(),
+            "malformed case {case} fails without state change ({rejected})"
+        );
+        assert_eq!(
+            before,
+            f.env.to_snapshot().ledger,
+            "malformed case {case} preserves ledger ({rejected})"
+        );
     }
 }
